@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
   libfci
-  VERSION 0.1.1
+  VERSION 0.2.0
   DESCRIPTION "Compact determinant full-CI solver library"
   HOMEPAGE_URL "https://github.com/DCM-Uni-Paderborn/libfci"
   LANGUAGES CXX)
