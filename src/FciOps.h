@@ -65,6 +65,7 @@ struct FHamiltonianTerm2e : public FHamiltonianTerm {
     BaseFactor = 0.5;
   };
 
+  double BlockThreshold = ThrNegl;
   uint nOrb;
   bool Spatial;
   double const

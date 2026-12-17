@@ -12,6 +12,7 @@ include(CMakePackageConfigHelpers)
 
 option(BUILD_SHARED_LIBS "Build shared libraries" OFF)
 option(LIBFCI_USE_OPENMP "Enable OpenMP parallel regions" ON)
+option(LIBFCI_ENABLE_ENSEMBLE "Enable iterative zero-temperature ensemble embedding" OFF)
 
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE
@@ -44,6 +45,21 @@ target_include_directories(
   fci PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
              $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(fci PRIVATE LAPACK::LAPACK)
+
+if(LIBFCI_ENABLE_ENSEMBLE)
+  find_path(EIGEN3_INCLUDE_DIR Eigen/Core PATH_SUFFIXES eigen3 REQUIRED)
+  target_include_directories(fci SYSTEM PRIVATE ${EIGEN3_INCLUDE_DIR})
+  target_sources(fci PRIVATE src/FciEnsemble.cpp src/FciDavidson.cpp)
+  include(CTest)
+  if(BUILD_TESTING)
+    add_executable(test_ensemble tests/ensemble.cpp)
+    target_compile_features(test_ensemble PRIVATE cxx_std_11)
+    target_include_directories(test_ensemble PRIVATE src)
+    target_include_directories(test_ensemble SYSTEM PRIVATE ${EIGEN3_INCLUDE_DIR})
+    target_link_libraries(test_ensemble PRIVATE libfci::fci)
+    add_test(NAME fci_ensemble COMMAND test_ensemble)
+  endif()
+endif()
 
 set_target_properties(
   fci

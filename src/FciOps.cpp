@@ -462,8 +462,7 @@ void FHamiltonianTerm2e::Contract(FFciVector &r, FFciVector &c,
       BlockContractCc1(pInpB, pInfoB, nBlkB, nBlkA, nBlkA * nPairs, 1 * nPairs,
                        AdrB, AdrA, &c(iBlockBegKA, 0), c.nStrA, 1, 'c', &csum);
 
-      if (csum > ThrNegl) { // <- mainly helpful for first iterations
-                            //      where c is nearly empty.
+      if (csum > BlockThreshold) {
         // contract with integrals:
         //     Dat[mn,K] = (mn|kl) Dat[kl,K].
         Mxm(pOutA, 1, nPairs, pOp2MatrixAA, 1, nPairs, pInpA, 1, nPairs, nPairs,

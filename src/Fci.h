@@ -39,3 +39,11 @@ extern bool g_BosonicSigns;
 #include "FciOps.h"
 #include "FciCsf.h"
 // clang-format on
+
+// Spin-summed (rdmB == nullptr) or spin-resolved transition densities.
+void Make1Rdms(double *rdmA, double *rdmB, uint nOrb, FFciVector &left,
+               FFciVector &right, FMemoryStack &mem);
+
+void PrepareEnsembleIntegrals(const double *eri, bool unrestricted,
+                              FFciVector &diagonal, FInt2eData *two,
+                              TArray<double> *core);

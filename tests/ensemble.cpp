@@ -1,0 +1,221 @@
+#include "FciDavidson.h"
+#include "libfci.h"
+#include <Eigen/QR>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <random>
+
+// Two orthogonal low-energy manifolds and a known reduced resolvent.
+static bool crossing() {
+  using namespace ensemble;
+  const int n = 96;
+  std::mt19937 rng(14);
+  std::normal_distribution<double> normal;
+  Mat basis(n, n);
+  for (int i = 0; i < basis.size(); ++i)
+    basis.data()[i] = normal(rng);
+  Mat u = basis.householderQr().householderQ();
+  Vec e = Vec::LinSpaced(n, 0., 4.);
+  e[1] = 0;
+  e[2] = 3e-7;
+  Mat guess;
+  for (int step = 0; step < 2; ++step) {
+    // At the second field an orthogonal, formerly excited pair becomes lowest.
+    if (step)
+      u.leftCols(3).swap(u.rightCols(3));
+    Mat h = u * e.asDiagonal() * u.transpose();
+    Field field{h.diagonal(), [&](const Vec &v) -> Vec { return h * v; }};
+    Roots s = field.ground(1e-10, guess);
+    if (s.count != 2 || s.e.size() < 4)
+      return false;
+    Mat l = s.u.leftCols(2), g = u.leftCols(2);
+    double dp = (g * g.transpose() - l * l.transpose()).norm();
+    double dr = (h * s.u - s.u * s.e.asDiagonal()).colwise().norm().maxCoeff();
+    Vec b = Vec::LinSpaced(n, -1., 1.);
+    Vec y = u.transpose() * b;
+    y.head(2).setZero();
+    for (int i = 2; i < n; ++i)
+      y[i] /= e[i];
+    Vec exact = u * y;
+    Vec actual = field.response(s, 0, b);
+    double err = (actual - exact).norm() / exact.norm();
+    if (!(dr < 2e-13 && dp < 1e-6 && err < 1e-6))
+      return false;
+  }
+  return true;
+}
+
+// Two-site Hubbard dimer with hopping -1/2, on-site repulsion 1 and
+// a 0.25 orbital shift. The ground energy and bond order are analytic.
+static bool dimer() {
+  double eri[16] = {};
+  eri[0] = eri[15] = 1.;
+  const double h[] = {0.25, -0.5, -0.5, 0.25};
+  const double bond = 2. / std::sqrt(5.);
+  double p[] = {1., bond, bond, 1.};
+  char error[512] = {};
+  libfci_ensemble *ctx = nullptr;
+  if (libfci_ensemble_create(&ctx, 2, 2, eri, 1e-10, error, sizeof error))
+    return false;
+  std::unique_ptr<libfci_ensemble, decltype(&libfci_ensemble_destroy)> owner(
+      ctx, libfci_ensemble_destroy);
+  for (int step = 0; step < 2; ++step) {
+    double energy, residual, width, out[4];
+    int verified, rank;
+    const double *weights = nullptr;
+    if (libfci_ensemble_step(ctx, h, p, -3., 1e-10, 1e-10, &energy, out,
+                             &verified, &residual, &rank, &width, &weights,
+                             error, sizeof error))
+      return false;
+    if (verified != step || rank != 1 || residual > 1e-12 ||
+        std::abs(energy - (1. - std::sqrt(5.) / 2)) > 1e-12)
+      return false;
+    for (int i = 0; i < 4; ++i)
+      if (std::abs(out[i] - p[i]) > 1e-12)
+        return false;
+  }
+  return true;
+}
+
+// Three electrons, one doubly occupied site and a coherent mixture on
+// the other two. Only the alpha density has fractional occupations.
+static bool spinCrossing(bool restricted) {
+  double eri[3 * 81] = {}, p[18] = {}, target[18] = {};
+  p[0] = p[4] = p[9] = target[0] = target[9] = 1.;
+  target[4] = .65;
+  target[8] = .35;
+  target[5] = target[7] = .20;
+  if (restricted)
+    eri[0] = .1;
+  else {
+    eri[81 + 4] = .08;
+    eri[81 + 8] = .04;
+  }
+  char error[512] = {};
+  libfci_ensemble *ctx = nullptr;
+  if (libfci_ensemble_create_blocks(&ctx, 2, restricted, 3, 3, 1, eri, 1e-10,
+                                    error, sizeof error))
+    return false;
+  std::unique_ptr<libfci_ensemble, decltype(&libfci_ensemble_destroy)> owner(
+      ctx, libfci_ensemble_destroy);
+  for (int step = 0; step < 16; ++step) {
+    double h[18], out[18], energy, residual, width;
+    for (int i = 0; i < 18; ++i)
+      h[i] = .035 * (p[i] - target[i]);
+    h[0] -= 1.;
+    h[9] -= 1.;
+    h[4] -= eri[81 + 4];
+    h[8] -= eri[81 + 8];
+    int verified, rank;
+    const double *weights = nullptr;
+    if (libfci_ensemble_step(ctx, h, p, 0., 1e-8, 1e-7, &energy, out, &verified,
+                             &residual, &rank, &width, &weights, error,
+                             sizeof error))
+      return false;
+    if (verified) {
+      for (int i = 0; i < 18; ++i)
+        if (std::abs(out[i] - target[i]) > 1e-7)
+          return false;
+      return rank == 2 && weights && std::abs(weights[0] - .25) < 1e-7 &&
+             std::abs(weights[1] - .75) < 1e-7 && residual <= 1e-7 &&
+             width <= 1e-10 && std::abs(energy + 2. - eri[0]) < 1e-8;
+    }
+    std::copy(out, out + 18, p);
+  }
+  return false;
+}
+
+// A large on-site repulsion leaves three singly occupied sites. A beta
+// field on site 0 gives -1 at fixed Ms, but -2/3 in the doublet sector
+// because the quartet accounts for 1/3 of the localized determinant.
+static bool doublet() {
+  double eri[81] = {}, h[18] = {}, p[18] = {};
+  eri[0] = eri[40] = eri[80] = 10.;
+  h[9] = -1.;
+  p[9] = 2. / 3.;
+  p[13] = p[17] = 1. / 6.;
+  for (int i : {0, 4, 8})
+    p[i] = 1. - p[9 + i];
+  char error[512] = {};
+  libfci_ensemble *ctx = nullptr;
+  if (libfci_ensemble_create_blocks(&ctx, 2, 1, 3, 3, 1, eri, 1e-10, error,
+                                    sizeof error))
+    return false;
+  std::unique_ptr<libfci_ensemble, decltype(&libfci_ensemble_destroy)> owner(
+      ctx, libfci_ensemble_destroy);
+  for (int step = 0; step < 2; ++step) {
+    double energy, residual, width, out[18];
+    int verified, rank;
+    const double *weights = nullptr;
+    if (libfci_ensemble_step(ctx, h, p, 0., 1e-9, 1e-9, &energy, out, &verified,
+                             &residual, &rank, &width, &weights, error,
+                             sizeof error) ||
+        verified != step || rank != 1 || std::abs(energy + 2. / 3.) > 1e-11)
+      return false;
+    for (int i = 0; i < 18; ++i)
+      if (std::abs(out[i] - p[i]) > 1e-10)
+        return false;
+  }
+  return true;
+}
+
+int main() {
+  if (!spinCrossing(false) || !spinCrossing(true) || !doublet()) {
+    std::fprintf(stderr,
+                 "Incorrect spin-resolved ensemble or spin projection\n");
+    return 1;
+  }
+  if (!crossing()) {
+    std::fprintf(stderr, "Incorrect ground projector or response\n");
+    return 1;
+  }
+  if (!dimer())
+    return 1;
+  // At self-consistency the lowest two orbitals are degenerate. The
+  // off-diagonal density requires coherences in the canonical basis.
+  double eri[81] = {}, p[9] = {2}, h[9], out[9];
+  const double target[] = {1.24, 0.18, 0, 0.18, 0.76, 0, 0, 0, 0};
+  char error[512] = {};
+  libfci_ensemble *ctx = nullptr;
+  if (!libfci_ensemble_create(&ctx, 3, 3, eri, 1e-10, error, sizeof error))
+    return 1;
+  // FCI(18,18) exceeds 32-bit determinant addressing.
+  if (!libfci_ensemble_create(&ctx, 18, 18, eri, 1e-10, error, sizeof error))
+    return 1;
+  if (libfci_ensemble_create(&ctx, 3, 2, eri, 1e-10, error, sizeof error))
+    return 1;
+  std::unique_ptr<libfci_ensemble, decltype(&libfci_ensemble_destroy)> owner(
+      ctx, libfci_ensemble_destroy);
+  for (int step = 0; step < 16; ++step) {
+    for (int i = 0; i < 9; ++i)
+      h[i] = 0.035 * (p[i] - target[i]);
+    h[8] += 0.7;
+    double energy, residual, width;
+    const double *weights = nullptr;
+    int verified, rank;
+    if (libfci_ensemble_step(ctx, h, p, 0., 1e-7, 1e-6, &energy, out, &verified,
+                             &residual, &rank, &width, &weights, error,
+                             sizeof error)) {
+      std::fprintf(stderr, "%s\n", error);
+      return 1;
+    }
+    if (verified) {
+      if (!step || rank != 3 || !weights || width > 1e-10 || residual > 1e-6 ||
+          std::abs(energy) > 1e-8)
+        return 1;
+      for (int i = 0; i < 9; ++i)
+        if (std::abs(out[i] - target[i]) > 1e-7)
+          return 1;
+      for (int i = 0; i < 3; ++i)
+        if (std::abs(weights[i] - (1. / 3. + 0.15 * (i - 1))) > 1e-7)
+          return 1;
+      return 0;
+    }
+    if (weights || std::abs(out[0] + out[4] + out[8] - 2) > 1e-10)
+      return 1;
+    std::copy(out, out + 9, p);
+  }
+  return 1;
+}

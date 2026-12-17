@@ -81,11 +81,6 @@ struct FFciContext : public FFciData {
   void TransformIntegrals2e(double *pInt2e, double const *pNewOrbXX,
                             double const *pNewOrbsYY, FMemoryStack &Mem);
 
-  // make the (transition) density matrix
-  //   pRdm[r + nOrb * s] = <cl|c^r_s|cr>
-  void Make1Rdms(double *pRdmA, double *pRdmB, uint nOrb, FFciVector &cl,
-                 FFciVector &cr, FMemoryStack &Mem);
-
   // evaluates the (nOrb x nOrb) x (nOrb x nOrb) 2-RDM-like object:
   //     pRdm2[rs,tu] = <c|E^r_s E^t_u|c>
   // If SpinPhase == (-1), then instead of E-operators, the operators
@@ -1019,8 +1014,8 @@ void FFciContext::PrintResult(std::string const &s, double v, int iState) {
 
 // make the (transition) density matrix
 //   pRdm[r + nOrb * s] = <cl|c^r_s|cr>
-void FFciContext::Make1Rdms(double *pRdmA, double *pRdmB, uint nOrb,
-                            FFciVector &cl, FFciVector &cr, FMemoryStack &Mem) {
+void Make1Rdms(double *pRdmA, double *pRdmB, uint nOrb, FFciVector &cl,
+               FFciVector &cr, FMemoryStack &Mem) {
   assert(compatible(cl, cr));
   assert(nOrb == cl.nOrb && nOrb == cr.nOrb);
 
@@ -1283,6 +1278,28 @@ void prepare_data(FFciData &data, int nspins, int norb, int nelec, int ms2,
 }
 } // namespace
 
+// The field changes between Davidson solves. Keep it separate from the
+// normal-ordering correction and the fixed two-electron diagonal.
+void PrepareEnsembleIntegrals(const double *eri, bool unrestricted,
+                              FFciVector &diagonal, FInt2eData *two,
+                              TArray<double> *core) {
+  const uint n = diagonal.nOrb;
+  for (int i = 0; i < (unrestricted ? 3 : 1); ++i)
+    copy_eris(two[i], eri + size_t(i) * n * n * n * n, n);
+  // Only like-spin products acquire a one-electron contraction.
+  CalcModCoreH(core[0], two[0], n, false);
+  if (unrestricted)
+    CalcModCoreH(core[1], two[2], n, false);
+  FDiagonalHEvalData eval;
+  eval.InitAB(&two[0][0], &two[unrestricted ? 2 : 0][0],
+              &two[unrestricted ? 1 : 0][0], &core[0][0],
+              &core[unrestricted ? 1 : 0][0], n, n * (n + 1) / 2, true);
+  for (uint j = 0; j < diagonal.nStrB; ++j)
+    for (uint i = 0; i < diagonal.nStrA; ++i)
+      diagonal(i, j) =
+          eval(diagonal.AdrA.MakePattern(i), diagonal.AdrB.MakePattern(j));
+}
+
 extern "C" int libfci_solve(int nspins, int norb, int nelec, int ms2,
                             const double *h1_a, const double *h1_b,
                             const double *eri_aa, const double *eri_ab,
@@ -1322,11 +1339,11 @@ extern "C" int libfci_solve(int nspins, int norb, int nelec, int ms2,
 
     *energy = context.fEnergyFci;
     if (nspins == 1) {
-      context.Make1Rdms(rdm1_a, nullptr, static_cast<uint>(norb),
-                        *context.pCoeff, *context.pCoeff, mem);
+      Make1Rdms(rdm1_a, nullptr, static_cast<uint>(norb), *context.pCoeff,
+                *context.pCoeff, mem);
     } else {
-      context.Make1Rdms(rdm1_a, rdm1_b, static_cast<uint>(norb),
-                        *context.pCoeff, *context.pCoeff, mem);
+      Make1Rdms(rdm1_a, rdm1_b, static_cast<uint>(norb), *context.pCoeff,
+                *context.pCoeff, mem);
     }
 
     fill_error(err_msg, err_msg_len, "");

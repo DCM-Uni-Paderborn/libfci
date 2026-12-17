@@ -1,5 +1,7 @@
 @PACKAGE_INIT@
 
+set(libfci_ENSEMBLE_FOUND @LIBFCI_ENABLE_ENSEMBLE@)
+
 if(NOT @BUILD_SHARED_LIBS@)
   include(CMakeFindDependencyMacro)
   if(NOT TARGET LAPACK::LAPACK)
