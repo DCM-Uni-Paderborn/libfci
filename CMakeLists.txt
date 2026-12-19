@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
   libfci
-  VERSION 0.2.0
+  VERSION 0.3.0
   DESCRIPTION "Compact determinant full-CI solver library"
   HOMEPAGE_URL "https://github.com/DCM-Uni-Paderborn/libfci"
   LANGUAGES CXX)
@@ -47,15 +47,13 @@ target_include_directories(
 target_link_libraries(fci PRIVATE LAPACK::LAPACK)
 
 if(LIBFCI_ENABLE_ENSEMBLE)
-  find_path(EIGEN3_INCLUDE_DIR Eigen/Core PATH_SUFFIXES eigen3 REQUIRED)
-  target_include_directories(fci SYSTEM PRIVATE ${EIGEN3_INCLUDE_DIR})
-  target_sources(fci PRIVATE src/FciEnsemble.cpp src/FciDavidson.cpp)
+  target_sources(fci PRIVATE src/FciEnsemble.cpp src/FciDavidson.cpp
+                             src/FciMatrix.cpp)
   include(CTest)
   if(BUILD_TESTING)
     add_executable(test_ensemble tests/ensemble.cpp)
     target_compile_features(test_ensemble PRIVATE cxx_std_11)
     target_include_directories(test_ensemble PRIVATE src)
-    target_include_directories(test_ensemble SYSTEM PRIVATE ${EIGEN3_INCLUDE_DIR})
     target_link_libraries(test_ensemble PRIVATE libfci::fci)
     add_test(NAME fci_ensemble COMMAND test_ensemble)
   endif()

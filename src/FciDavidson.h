@@ -1,12 +1,9 @@
 #pragma once
 
-#include <Eigen/Core>
+#include "FciMatrix.h"
 #include <functional>
 
 namespace ensemble {
-using Mat = Eigen::MatrixXd;
-using Vec = Eigen::VectorXd;
-
 struct Roots {
   Vec e;
   Mat u;

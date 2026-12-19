@@ -1,45 +1,46 @@
 #include "FciDavidson.h"
-#include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace ensemble {
 Roots Field::davidson(int nroots, double tol, const Mat &guess) const {
   const int dim = diagonal.size();
   const int capacity = std::min(dim, std::max(40, 8 * nroots));
-  Mat basis(dim, capacity), products(dim, capacity);
-  int used = 0, computed = 0;
+  Mat basis(dim, 0), products(dim, 0);
+  basis.values.reserve(size_t(dim) * capacity);
+  products.values.reserve(size_t(dim) * capacity);
   auto append = [&](Vec v) {
-    if (used == capacity)
+    if (basis.cols == capacity)
       return;
-    auto b = basis.leftCols(used);
-    for (int pass = 0; pass < 2; ++pass) {
-      Vec overlaps = b.transpose() * v;
-      v.noalias() -= b * overlaps;
-    }
-    const double norm = v.norm();
-    if (norm > 1e-14)
-      basis.col(used++) = v / norm;
+    for (int pass = 0; pass < 2; ++pass)
+      projectOut(basis, v);
+    const double length = norm(v);
+    if (length > 1e-14)
+      basis.append(scaled(std::move(v), 1. / length));
   };
 
-  for (int i = 0; i < guess.cols(); ++i)
-    append(guess.col(i));
+  for (int i = 0; i < guess.cols; ++i)
+    append(guess.column(i));
   std::vector<int> order(dim);
   std::iota(order.begin(), order.end(), 0);
   std::partial_sort(order.begin(), order.begin() + nroots, order.end(),
                     [&](int a, int b) { return diagonal[a] < diagonal[b]; });
-  for (int i = 0; i < nroots; ++i)
-    append(Vec::Unit(dim, order[i]));
+  for (int i = 0; i < nroots; ++i) {
+    Vec unit(dim);
+    unit[order[i]] = 1.;
+    append(std::move(unit));
+  }
 
   // Do not stay in a previous symmetry sector at a level crossing. Seed
   // independent directions for all roots, including exact multiplicities.
   std::mt19937 rng(1729);
   std::uniform_real_distribution<double> sample(-1., 1.);
-  for (int j = 0; j < nroots && used < dim; ++j) {
+  for (int j = 0; j < nroots && basis.cols < dim; ++j) {
     Vec v(dim);
     for (int i = 0; i < dim; ++i)
       v[i] = sample(rng);
@@ -48,42 +49,44 @@ Roots Field::davidson(int nroots, double tol, const Mat &guess) const {
 
   Roots r;
   for (int it = 0; it < 512; ++it) {
-    for (; computed < used; ++computed)
-      products.col(computed) = apply(basis.col(computed));
-    Mat small = basis.leftCols(used).transpose() * products.leftCols(used);
-    Eigen::SelfAdjointEigenSolver<Mat> eig(small);
-    if (eig.info() != Eigen::Success)
-      throw std::runtime_error("Davidson subspace diagonalization failed");
-    auto y = eig.eigenvectors().leftCols(nroots);
-    r.e = eig.eigenvalues().head(nroots);
-    r.u = basis.leftCols(used) * y;
-    Mat hu = products.leftCols(used) * y;
-    Mat residual = hu - r.u * r.e.asDiagonal();
-    if (!residual.allFinite())
+    while (products.cols < basis.cols)
+      products.append(apply(basis.column(products.cols)));
+    Spectrum eig(product(basis, products, 'T'));
+    Mat y = eig.u.first(nroots);
+    r.e.assign(eig.e.begin(), eig.e.begin() + nroots);
+    r.u = product(basis, y);
+    Mat residual = product(products, y);
+    Vec lengths(nroots);
+    for (int i = 0; i < nroots; ++i) {
+      for (int j = 0; j < dim; ++j)
+        residual(j, i) -= r.e[i] * r.u(j, i);
+      lengths[i] = norm(residual.column(i));
+    }
+    if (!finite(lengths))
       throw std::runtime_error("Nonfinite Davidson residual");
-    if (residual.colwise().norm().maxCoeff() <= tol)
+    if (maxabs(lengths) <= tol)
       return r;
-    if (used == dim)
+    if (basis.cols == dim)
       throw std::runtime_error("CI residual exceeds requested accuracy");
 
-    if (used + nroots > capacity) {
+    if (basis.cols + nroots > capacity) {
       // Thick restart. Transform H*V with V rather than applying H again.
-      const int keep = std::min(used, 2 * nroots);
-      auto rotation = eig.eigenvectors().leftCols(keep);
-      basis.leftCols(keep) = (basis.leftCols(used) * rotation).eval();
-      products.leftCols(keep) = (products.leftCols(used) * rotation).eval();
-      computed = used = keep;
+      Mat rotation = eig.u.first(std::min(basis.cols, 2 * nroots));
+      basis = product(basis, rotation);
+      products = product(products, rotation);
     }
     for (int i = 0; i < nroots; ++i) {
-      Vec v = residual.col(i);
-      if (v.norm() <= tol)
+      if (lengths[i] <= tol)
         continue;
-      const int old = used;
-      append(v.array() / (diagonal.array() - r.e[i]).max(1e-4));
-      if (used == old)
-        append(v);
+      const int old = basis.cols;
+      Vec v = residual.column(i);
+      for (int j = 0; j < dim; ++j)
+        v[j] /= std::max(1e-4, diagonal[j] - r.e[i]);
+      append(std::move(v));
+      if (basis.cols == old)
+        append(residual.column(i));
     }
-    if (used == computed)
+    if (basis.cols == products.cols)
       throw std::runtime_error("CI Davidson subspace stagnated");
   }
   throw std::runtime_error("CI Davidson did not converge");
@@ -92,17 +95,18 @@ Roots Field::davidson(int nroots, double tol, const Mat &guess) const {
 Roots Field::ground(double gap, Mat &guess) const {
   const int dim = diagonal.size();
   const double tol = std::min(2e-13, gap * 0.01);
-  int requested = std::min(dim, std::max(2, int(guess.cols())));
+  int requested = std::min(dim, std::max(2, int(guess.cols)));
   for (;;) {
     Roots r = davidson(requested, tol, guess);
-    r.count = (r.e.array() <= r.e[0] + gap).count();
+    r.count =
+        std::upper_bound(r.e.begin(), r.e.end(), r.e[0] + gap) - r.e.begin();
     // Require a converged root beyond the window unless the entire
     // CI sector is included. Never truncate a ground-state cluster.
     // Include nearby *excited* Ritz vectors as a deflation space too.
     // This preconditioning threshold does not affect the ensemble rank.
     if (requested == dim || (r.count < requested &&
                              r.e[requested - 1] - r.e[r.count - 1] >= 1e-4)) {
-      guess = r.u.leftCols(std::min(dim, r.count + 1));
+      guess = r.u.first(std::min(dim, r.count + 1));
       return r;
     }
     guess = r.u;
@@ -116,41 +120,47 @@ Roots Field::ground(double gap, Mat &guess) const {
 Vec Field::response(const Roots &states, int root, const Vec &rhs) const {
   const double e = states.e[root];
   const Mat &low = states.u;
-  Vec resolved = Vec::Zero(rhs.size());
-  for (int j = states.count; j < low.cols(); ++j)
-    resolved += low.col(j) * (low.col(j).dot(rhs) / (states.e[j] - e));
-  auto project = [&](Vec v) -> Vec {
-    Vec overlap = low.transpose() * v;
-    v.noalias() -= low * overlap;
+  Vec resolved(rhs.size());
+  for (int j = states.count; j < low.cols; ++j) {
+    Vec excited = low.column(j);
+    add(resolved, excited, dot(excited, rhs) / (states.e[j] - e));
+  }
+  auto project = [&](Vec v) {
+    projectOut(low, v);
     return v;
   };
-  const Vec inv = (diagonal.array() - e).max(1e-4).inverse();
+  Vec inv = diagonal;
+  for (double &x : inv)
+    x = 1. / std::max(1e-4, x - e);
   const Vec b = project(rhs);
-  Vec x = Vec::Zero(b.size()), r = b, direction;
-  const double tol = 1e-11 * std::max(1., b.norm());
+  Vec x(b.size()), r = b, direction;
+  const double tol = 1e-11 * std::max(1., norm(b));
   double previous = 0;
   for (int it = 0; it < 1024; ++it) {
-    if (r.norm() <= tol) {
+    if (norm(r) <= tol) {
       if (!it)
         return resolved;
       // Check the actual projected residual, not only the recurrence.
-      r = project(b - apply(x) + e * x);
-      if (r.norm() <= tol)
-        return resolved + project(x);
+      r = project(sum(sum(b, apply(x), -1.), x, e));
+      if (norm(r) <= tol)
+        return sum(resolved, project(x));
       previous = 0;
     }
-    Vec z = project(inv.cwiseProduct(r));
-    double rz = r.dot(z);
+    Vec z = r;
+    for (size_t j = 0; j < z.size(); ++j)
+      z[j] *= inv[j];
+    projectOut(low, z);
+    double rz = dot(r, z);
     if (previous == 0)
       direction = z;
     else
-      direction = z + (rz / previous) * direction;
-    Vec image = project(apply(direction) - e * direction);
-    double curvature = direction.dot(image);
+      direction = sum(z, direction, rz / previous);
+    Vec image = project(sum(apply(direction), direction, -e));
+    double curvature = dot(direction, image);
     if (!(curvature > 0 && rz > 0))
       throw std::runtime_error("Indefinite projected CI response");
-    x += (rz / curvature) * direction;
-    r -= (rz / curvature) * image;
+    add(x, direction, rz / curvature);
+    add(r, image, -rz / curvature);
     previous = rz;
   }
   throw std::runtime_error("Projected CI response did not converge");

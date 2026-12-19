@@ -37,9 +37,9 @@ void DSYRK(char const &UpLo, char const &TransA, FINTARG N, FINTARG K,
            FINTARG ldc);
 
 #define DGEMV FORT_Extern(dgemv, DGEMV)
-void DGEMV(char const &Trans, FINTARG M, FINTARG N, FDBLARG Alpha, double *A,
-           FINTARG lda, double *X, FINTARG incx, FDBLARG Beta, double *y,
-           FINTARG incy);
+void DGEMV(char const &Trans, FINTARG M, FINTARG N, FDBLARG Alpha,
+           const double *A, FINTARG lda, const double *X, FINTARG incx,
+           FDBLARG Beta, double *y, FINTARG incy);
 
 // computes eigenvalues and eigenvectors of a symmetric matrix:
 //  jobz: 'N'/'V': compute eigenvalues only/compute also eigenvectors
@@ -70,9 +70,9 @@ void DTRTRI(char const &Uplo, char const &Diag, FINTARG N, double *pA,
             FINTARG LDA, FORTINT *info);
 
 // solves A * X = B for X. n: number of equations (order of A).
-// needs LU decomposition as input.
+// A and B are overwritten by the LU factors and solution.
 #define DGESV FORT_Extern(dgesv, DGESV)
-void DGESV(FINTARG n, FINTARG nrhs, double *A, FINTARG lda, FINTARG ipivot,
+void DGESV(FINTARG n, FINTARG nrhs, double *A, FINTARG lda, FORTINT *ipivot,
            double *B, FINTARG ldb, FORTINT &info);
 
 #define DPOTRF FORT_Extern(dpotrf, DPOTRF)
