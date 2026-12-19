@@ -1,6 +1,5 @@
 #include "FciDavidson.h"
 #include "libfci.h"
-#include <Eigen/QR>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -13,34 +12,58 @@ static bool crossing() {
   const int n = 96;
   std::mt19937 rng(14);
   std::normal_distribution<double> normal;
-  Mat basis(n, n);
-  for (int i = 0; i < basis.size(); ++i)
-    basis.data()[i] = normal(rng);
-  Mat u = basis.householderQr().householderQ();
-  Vec e = Vec::LinSpaced(n, 0., 4.);
+  // Random plane rotations give a dense orthogonal basis without a QR
+  // dependency.
+  Mat u = Mat::identity(n);
+  for (int j = 0; j < n; ++j)
+    for (int k = 0; k < j; ++k) {
+      double angle = normal(rng), c = std::cos(angle), s = std::sin(angle);
+      for (int i = 0; i < n; ++i) {
+        double x = u(i, j), y = u(i, k);
+        u(i, j) = c * x - s * y;
+        u(i, k) = s * x + c * y;
+      }
+    }
+  Vec e(n), b(n);
+  for (int i = 0; i < n; ++i) {
+    e[i] = 4. * i / (n - 1);
+    b[i] = -1. + 2. * i / (n - 1);
+  }
   e[1] = 0;
   e[2] = 3e-7;
   Mat guess;
   for (int step = 0; step < 2; ++step) {
     // At the second field an orthogonal, formerly excited pair becomes lowest.
     if (step)
-      u.leftCols(3).swap(u.rightCols(3));
-    Mat h = u * e.asDiagonal() * u.transpose();
-    Field field{h.diagonal(), [&](const Vec &v) -> Vec { return h * v; }};
+      for (int i = 0; i < 3; ++i)
+        std::swap_ranges(u.col(i), u.col(i) + n, u.col(n - 3 + i));
+    Mat h(n, n);
+    Vec diagonal(n);
+    for (int j = 0; j < n; ++j) {
+      for (int k = 0; k < n; ++k)
+        for (int i = 0; i < n; ++i)
+          h(i, j) += u(i, k) * e[k] * u(j, k);
+      diagonal[j] = h(j, j);
+    }
+    Field field{diagonal, [&](const Vec &v) { return multiply(h, v); }};
     Roots s = field.ground(1e-10, guess);
     if (s.count != 2 || s.e.size() < 4)
       return false;
-    Mat l = s.u.leftCols(2), g = u.leftCols(2);
-    double dp = (g * g.transpose() - l * l.transpose()).norm();
-    double dr = (h * s.u - s.u * s.e.asDiagonal()).colwise().norm().maxCoeff();
-    Vec b = Vec::LinSpaced(n, -1., 1.);
-    Vec y = u.transpose() * b;
-    y.head(2).setZero();
-    for (int i = 2; i < n; ++i)
-      y[i] /= e[i];
-    Vec exact = u * y;
+    Mat l = s.u.first(2), g = u.first(2);
+    double dp = norm(sum(product(g, g, 'N', 'T').values,
+                         product(l, l, 'N', 'T').values, -1.));
+    double dr = 0;
+    for (int i = 0; i < s.u.cols; ++i) {
+      Vec v = s.u.column(i);
+      dr = std::max(dr, norm(sum(multiply(h, v), v, -s.e[i])));
+    }
+    Vec exact(n);
+    for (int i = 2; i < n; ++i) {
+      Vec v = u.column(i);
+      add(exact, v, dot(v, b) / e[i]);
+    }
     Vec actual = field.response(s, 0, b);
-    double err = (actual - exact).norm() / exact.norm();
+    double err = norm(sum(actual, exact, -1.)) / norm(exact);
     if (!(dr < 2e-13 && dp < 1e-6 && err < 1e-6))
       return false;
   }

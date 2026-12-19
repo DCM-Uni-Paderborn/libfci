@@ -24,8 +24,8 @@ OpenMP is enabled by default. It can be disabled with `-DLIBFCI_USE_OPENMP=OFF`.
 ## Zero-temperature ensemble embedding
 
 Configure with `-DLIBFCI_ENABLE_ENSEMBLE=ON` for the optional ensemble solver.
-It requires the Eigen 3 headers at build time (set `EIGEN3_INCLUDE_DIR`
-if necessary) and LAPACK. Run `ctest --test-dir build` to test the C API.
+It uses the same BLAS and LAPACK libraries as the single-state solver.
+Run `ctest --test-dir build` to test the C API.
 This option is for small, partially filled spaces with real spatial orbitals.
 Use `libfci_ensemble_create_blocks` to choose the spin sector:
 
