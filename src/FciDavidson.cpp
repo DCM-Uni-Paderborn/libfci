@@ -48,6 +48,7 @@ Roots Field::davidson(int nroots, double tol, const Mat &guess) const {
   }
 
   Roots r;
+  int refreshes = 0;
   for (int it = 0; it < 512; ++it) {
     while (products.cols < basis.cols)
       products.append(apply(basis.column(products.cols)));
@@ -64,6 +65,18 @@ Roots Field::davidson(int nroots, double tol, const Mat &guess) const {
     }
     if (!finite(lengths))
       throw std::runtime_error("Nonfinite Davidson residual");
+    if (refreshes && maxabs(lengths) <= tol) {
+      // After a recovery, check the Ritz vectors against fresh H applications.
+      for (int i = 0; i < nroots; ++i) {
+        Vec v = r.u.column(i);
+        Vec hv = apply(v);
+        add(hv, v, -r.e[i]);
+        residual.setColumn(i, hv);
+        lengths[i] = norm(hv);
+      }
+      if (!finite(lengths))
+        throw std::runtime_error("Nonfinite refreshed Davidson residual");
+    }
     if (maxabs(lengths) <= tol)
       return r;
     if (basis.cols == dim)
@@ -86,8 +99,24 @@ Roots Field::davidson(int nroots, double tol, const Mat &guess) const {
       if (basis.cols == old)
         append(residual.column(i));
     }
-    if (basis.cols == products.cols)
+    if (basis.cols != products.cols)
+      continue;
+
+    // Neither preconditioned nor raw residuals supplied a new direction.
+    // Reorthogonalize the Ritz vectors and recompute H*V from scratch.
+    if (refreshes == 2)
       throw std::runtime_error("CI Davidson subspace stagnated");
+    ++refreshes;
+    basis = Mat(dim, 0);
+    products = Mat(dim, 0);
+    for (int i = 0; i < nroots; ++i)
+      append(r.u.column(i));
+    if (basis.cols != nroots)
+      throw std::runtime_error("Rank loss in Davidson refresh");
+    Vec seed(dim);
+    for (double &x : seed)
+      x = sample(rng);
+    append(std::move(seed));
   }
   throw std::runtime_error("CI Davidson did not converge");
 }
