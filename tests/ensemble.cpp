@@ -104,12 +104,19 @@ static bool dimer() {
 
 // Three electrons, one doubly occupied site and a coherent mixture on
 // the other two. Only the alpha density has fractional occupations.
-static bool spinCrossing(bool restricted) {
+static bool spinCrossing(bool restricted, bool near = false) {
   double eri[3 * 81] = {}, p[18] = {}, target[18] = {};
   p[0] = p[4] = p[9] = target[0] = target[9] = 1.;
   target[4] = .65;
   target[8] = .35;
   target[5] = target[7] = .20;
+  // Start close in density, but outside the ground-state energy window.
+  // Half the initial model slope keeps the first rebuilt field split.
+  if (near) {
+    std::copy_n(target, 18, p);
+    p[4] += 3e-8;
+    p[8] -= 3e-8;
+  }
   if (restricted)
     eri[0] = .1;
   else {
@@ -126,7 +133,7 @@ static bool spinCrossing(bool restricted) {
   for (int step = 0; step < 16; ++step) {
     double h[18], out[18], energy, residual, width;
     for (int i = 0; i < 18; ++i)
-      h[i] = .035 * (p[i] - target[i]);
+      h[i] = (near ? .0175 : .035) * (p[i] - target[i]);
     h[0] -= 1.;
     h[9] -= 1.;
     h[4] -= eri[81 + 4];
@@ -137,6 +144,13 @@ static bool spinCrossing(bool restricted) {
                              &residual, &rank, &width, &weights, error,
                              sizeof error))
       return false;
+    if (near && step < 2) {
+      if (verified || rank != 1 || weights || residual <= 1e-7)
+        return false;
+      for (int i = 0; i < 18; ++i)
+        if (std::abs(out[i] - p[i]) > 1e-7)
+          return false;
+    }
     if (verified) {
       for (int i = 0; i < 18; ++i)
         if (std::abs(out[i] - target[i]) > 1e-7)
@@ -185,7 +199,8 @@ static bool doublet() {
 }
 
 int main() {
-  if (!spinCrossing(false) || !spinCrossing(true) || !doublet()) {
+  if (!spinCrossing(false) || !spinCrossing(true) || !doublet() ||
+      !spinCrossing(false, true) || !spinCrossing(true, true)) {
     std::fprintf(stderr,
                  "Incorrect spin-resolved ensemble or spin projection\n");
     return 1;

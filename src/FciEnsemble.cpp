@@ -356,11 +356,19 @@ Vec dual(Hamiltonian &ham, const Mat &kernel, const Vec &p, const Vec &h) {
   double value = objective(x, g);
   for (int it = 0; it < 100 && maxabs(g) > 1e-10; ++it) {
     Vec step = scaled(multiply(inv, g), -1.), g1;
+    // The dual is 1-strongly convex: the negative lowest eigenvalue is
+    // convex and the quadratic contributes ||step||^2/2. Skip trial fields
+    // that cannot decrease the objective before calling Davidson.
+    const double radius = 2. * norm(g);
+    if (!finite(step))
+      break;
     double next = 0;
     for (;;) {
-      next = objective(sum(x, step), g1);
-      if (next <= value + 1e-4 * dot(g, step))
-        break;
+      if (norm(step) <= radius) {
+        next = objective(sum(x, step), g1);
+        if (next <= value + 1e-4 * dot(g, step))
+          break;
+      }
       ct::Scale(step.data(), 0.5, step.size());
       if (maxabs(step) < 1.e-15)
         break;
@@ -396,7 +404,8 @@ struct Proposal {
 // impose a scalar projected Hamiltonian, with unobservable directions
 // removed by SVD. The complementary states supply the density response.
 Vec correct(Hamiltonian &ham, const ensemble::Field &field,
-            const ensemble::Roots &s, const Vec &x, const Mat &kernel, Mat &w) {
+            const ensemble::Roots &s, const Vec &x, const Mat &kernel, Mat &w,
+            double epsP = 0.) {
   const int d = ham.d, m = s.count;
   require(m <= std::numeric_limits<FORTINT>::max() / m,
           "Transition map exceeds LAPACK integer range");
@@ -427,44 +436,124 @@ Vec correct(Hamiltonian &ham, const ensemble::Field &field,
   Mat weights = Mat::identity(m, 1. / m);
   add(weights.values, multiply(svd.vt, coeff, 'T'));
   w = project(std::move(weights), 1., 1.);
-  // Sternheimer response. Only one right hand side is live at a time.
+  const Vec mismatch = sum(ham.density(low, w), x, -1.);
+  if (epsP > 0 && maxabs(mismatch) > std::sqrt(epsP))
+    return {};
   Mat response(d, d);
   Mat weighted = product(low, w);
-  for (int i = 0; i < d; ++i) {
-    Vec unit(d);
-    unit[i] = 1.;
-    Mat op = unpack(unit, ham.n);
+  auto susceptibility = [&](const Vec &v) {
+    Mat op = unpack(v, ham.n);
+    Vec change(d);
     for (int a = 0; a < m; ++a) {
-      Vec rhs = scaled(ham.apply(op, low.column(a), false), -1.);
-      Vec du = field.response(s, a, rhs);
-      Vec t = ham.transition(du, weighted.column(a));
+      Vec f = scaled(ham.apply(op, low.column(a), false), -1.);
+      Vec du = field.response(s, a, f);
+      add(change, ham.transition(du, weighted.column(a)), 2.);
+    }
+    return change;
+  };
+  if (epsP > 0) {
+    // The projected resolvent includes the nearby excited roots already
+    // resolved by Davidson. This approximation is only used to predict.
+    for (int l = m; l < s.u.cols; ++l) {
+      Vec excited = s.u.column(l);
+      for (int a = 0; a < m; ++a) {
+        Vec t = ham.transition(excited, low.column(a));
+        Vec u = ham.transition(excited, weighted.column(a));
+        for (int i = 0; i < d; ++i)
+          ct::Add(response.col(i), u.data(), -2. * t[i] / (s.e[l] - s.e[a]), d);
+      }
+    }
+  } else {
+    for (int i = 0; i < d; ++i) {
+      Vec unit(d);
+      unit[i] = 1.;
+      Vec t = susceptibility(unit);
       for (int j = 0; j < d; ++j)
-        response(i, j) += 2 * t[j];
+        response(i, j) = t[j];
     }
   }
-  // Coupled Newton equations for the density and the independent constraints.
-  Mat lhs = Mat::identity(d + r);
-  Mat rk = product(response, kernel), bk = product(b, kernel, 'T');
-  Vec rhs = sum(ham.density(low, w), x, -1.);
-  rhs.resize(d + r);
-  for (int j = 0; j < d; ++j) {
-    ct::Add(lhs.col(j), rk.col(j), -1., d);
+  auto solve = [&]() {
+    // Coupled Newton equations for the density and the independent constraints.
+    Mat lhs = Mat::identity(d + r);
+    Mat rk = product(response, kernel), bk = product(b, kernel, 'T');
+    Vec rhs = mismatch;
+    rhs.resize(d + r);
+    for (int j = 0; j < d; ++j) {
+      ct::Add(lhs.col(j), rk.col(j), -1., d);
+      for (int i = 0; i < r; ++i)
+        lhs(d + i, j) = bk(i, j);
+    }
+    for (int i = 0; i < r; ++i) {
+      lhs(d + i, d + i) = 0;
+      ct::Add(lhs.col(d + i), b.col(i), -1., d);
+      for (int a = 0; a < m; ++a)
+        rhs[d + i] -= svd.vt(i, a + m * a) * (s.e[a] - s.e[0]) / svd.sigma[i];
+    }
+    std::vector<FORTINT> pivots(d + r);
+    FORTINT info;
+    DGESV(d + r, 1, lhs.values.data(), d + r, pivots.data(), rhs.data(), d + r,
+          info);
+    require(!info, "Singular ensemble Newton system");
+    return rhs;
+  };
+  Vec rhs = solve();
+  if (epsP > 0) {
+    // Update the response only in directions needed by the coupled solve.
+    // The projected resolvent is negative semidefinite. Each rank-one
+    // update makes the response exact along another field direction.
+    for (int k = 0; k < d; ++k) {
+      Vec v = multiply(kernel, Vec(rhs.begin(), rhs.begin() + d));
+      double scale = norm(v);
+      if (scale == 0.)
+        break;
+      ct::Scale(v.data(), 1. / scale, d);
+      Vec diff = sum(susceptibility(v), multiply(response, v), -1.);
+      if (maxabs(diff) * scale < 0.05 * epsP)
+        break;
+      double curvature = dot(v, diff);
+      if (!(curvature <
+            -std::sqrt(std::numeric_limits<double>::epsilon()) * norm(diff)))
+        return {};
+      for (int i = 0; i < d; ++i)
+        ct::Add(response.col(i), diff.data(), diff[i] / curvature, d);
+      rhs = solve();
+    }
+    Vec delta(svd.sigma.size());
     for (int i = 0; i < r; ++i)
-      lhs(d + i, j) = bk(i, j);
+      delta[i] = rhs[d + i] / svd.sigma[i];
+    add(w.values, multiply(svd.vt, delta, 'T'));
+    w = project(std::move(w), 1., 1.);
   }
-  for (int i = 0; i < r; ++i) {
-    lhs(d + i, d + i) = 0;
-    ct::Add(lhs.col(d + i), b.col(i), -1., d);
-    for (int a = 0; a < m; ++a)
-      rhs[d + i] -= svd.vt(i, a + m * a) * (s.e[a] - s.e[0]) / svd.sigma[i];
-  }
-  std::vector<FORTINT> pivots(d + r);
-  FORTINT info;
-  DGESV(d + r, 1, lhs.values.data(), d + r, pivots.data(), rhs.data(), d + r,
-        info);
-  require(!info, "Singular ensemble Newton system");
   rhs.resize(d);
   return rhs;
+}
+
+// Keep a nearly degenerate cluster together only for the Newton step.
+// The next call still measures the ground space using the physical gap.
+Proposal crossing(Hamiltonian &ham, const Mat &kernel, const Vec &p,
+                  const ensemble::Field &field, ensemble::Roots s, double gap,
+                  double epsP) {
+  for (int m = std::max(2, s.count); m <= s.u.cols; ++m) {
+    double width = s.e[m - 1] - s.e[0];
+    if (m < s.u.cols) {
+      double separation = s.e[m] - s.e[m - 1];
+      if (separation <= gap || width * width > gap * separation)
+        continue;
+    } else if (m != ham.q.dim || width > gap)
+      continue;
+    s.count = m;
+    Mat w;
+    Vec dx = correct(ham, field, s, p, kernel, w, epsP);
+    if (dx.empty() || !finite(dx) || maxabs(dx) > std::sqrt(epsP))
+      continue;
+    Mat low = s.u.first(m);
+    if (maxabs(sum(ham.density(low, w), p, -1.)) > std::sqrt(epsP))
+      continue;
+    Vec next =
+        pack(ham.projectDensity(unpack(sum(p, ham.centered(dx)), ham.n)));
+    return {std::move(next), std::move(low), std::move(w)};
+  }
+  return {};
 }
 
 Proposal predict(Hamiltonian &ham, const Mat &kernel, const Vec &p,
@@ -516,6 +605,7 @@ struct libfci_ensemble {
   Vec lastP, lastH, anchorP, anchorH, weights;
   Proposal trial;
   bool probe = false;
+  double lastSmall = std::numeric_limits<double>::infinity();
 
   libfci_ensemble(int n, int ne, int ms2, int spins, bool unrestricted,
                   const double *eri, double gap)
@@ -569,7 +659,8 @@ struct libfci_ensemble {
     Vec p = pack(input), h = ham.centered(pack(field));
     bool first = lastP.empty();
     observe(p, h);
-    auto s = ham.field(h).ground(gap, ham.guess);
+    auto ci = ham.field(h);
+    auto s = ci.ground(gap, ham.guess);
     rank = s.count;
     width = s.e[rank - 1] - s.e[0];
     energy = s.e[0];
@@ -591,12 +682,27 @@ struct libfci_ensemble {
     if (valid && !probe && residual <= epsP)
       return input;
 
+    if (!probe) {
+      trial = crossing(ham, kernel, p, ci, std::move(s), gap, epsP);
+      if (trial.basis.cols) {
+        Mat out = unpack(trial.p, n);
+        ham.checkDensity(out);
+        return out;
+      }
+    }
     // Probe calls update the field secant, then correct the undisplaced anchor.
     trial = predict(ham, kernel, probe ? anchorP : p, probe ? anchorH : h, gap);
     Mat out = unpack(trial.p, n);
     Mat diff = out;
     add(diff.values, input.values, -1.);
-    probe = maxabs(diff.values) <= epsP;
+    // A small predicted step can still restore the much narrower energy
+    // degeneracy. Try it without discarding its frame while it shrinks.
+    // Only the independent raw-density test above can certify convergence.
+    const double size = maxabs(diff.values);
+    const bool small = size <= epsP;
+    probe = small && size >= lastSmall;
+    lastSmall =
+        small && !probe ? size : std::numeric_limits<double>::infinity();
     if (probe) {
       anchorP = p;
       anchorH = h;
